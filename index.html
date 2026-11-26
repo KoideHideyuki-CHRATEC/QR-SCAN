@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>QRスキャナ</title>
+<style>
+:root{--bg:#fff;--fg:#111;--card:#f2f2f7;--accent:#0a84ff;--ok:#30d158;--ng:#ff453a}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--fg:#f5f5f7;--card:#1c1c1e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px -apple-system,sans-serif;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+h1{font-size:18px;margin:12px 0 8px}
+#cats{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+#cats button{flex:1 1 40%;padding:14px 8px;font-size:17px;border:2px solid var(--card);border-radius:12px;background:var(--card);color:var(--fg)}
+#cats button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+#view{position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:1/1}
+video{width:100%;height:100%;object-fit:cover}
+#flash{position:absolute;inset:0;border:6px solid transparent;border-radius:14px;pointer-events:none;transition:border-color .3s}
+#flash.ok{border-color:var(--ok)}
+#msg{margin:8px 0;min-height:24px;font-weight:600}
+#log{list-style:none;padding:0;margin:0}
+#log li{background:var(--card);border-radius:10px;padding:8px 10px;margin-bottom:6px;font-size:14px;word-break:break-all}
+#log small{opacity:.6;display:block}
+.row{display:flex;gap:8px;margin:8px 0}
+.row button{flex:1;padding:10px;border-radius:10px;border:0;background:var(--card);color:var(--fg);font-size:14px}
+</style>
+</head>
+<body>
+<h1>QRスキャナ <span id="q" style="font-size:12px;opacity:.6"></span></h1>
+<div id="cats"></div>
+<div id="view"><video id="v" playsinline muted></video><div id="flash"></div></div>
+<div id="msg">カメラを起動中…</div>
+<div class="row">
+  <button id="edit">区分を編集</button>
+  <button id="url">送信先URL設定</button>
+</div>
+<ul id="log"></ul>
+<canvas id="c" hidden></canvas>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+};
+let cats = store.get('cats', ['入荷','出荷','棚卸','返品']);
+let cur = store.get('cur', cats[0]);
+let gasUrl = store.get('gas', '');
+let queue = store.get('queue', []);
+let last = {code:'', t:0};
+const recent = [];
+
+function renderCats(){
+  if(!cats.includes(cur)) cur = cats[0];
+  $('cats').innerHTML = '';
+  cats.forEach(c => {
+    const b = document.createElement('button');
+    b.textContent = c;
+    if(c === cur) b.className = 'on';
+    b.onclick = () => { cur = c; store.set('cur', cur); renderCats(); };
+    $('cats').appendChild(b);
+  });
+}
+$('edit').onclick = () => {
+  const s = prompt('区分をカンマ区切りで入力', cats.join(','));
+  if(s){ const a = s.split(',').map(x => x.trim()).filter(Boolean); if(a.length){ cats = a; store.set('cats', cats); renderCats(); } }
+};
+$('url').onclick = () => {
+  const s = prompt('Apps Script のウェブアプリURL', gasUrl);
+  if(s !== null){ gasUrl = s.trim(); store.set('gas', gasUrl); flush(); }
+};
+
+const pad = n => String(n).padStart(2,'0');
+function now(){ const d = new Date(); return `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+
+let beepCtx;
+function beep(){
+  try{
+    beepCtx = beepCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = beepCtx.createOscillator(), g = beepCtx.createGain();
+    o.frequency.value = 1000; g.gain.value = .2;
+    o.connect(g); g.connect(beepCtx.destination);
+    o.start(); o.stop(beepCtx.currentTime + .12);
+  }catch(e){}
+}
+
+function record(code){
+  const item = {time: now(), category: cur, code};
+  queue.push(item); store.set('queue', queue);
+  recent.unshift(item); if(recent.length > 20) recent.pop();
+  $('log').innerHTML = recent.map(i => `<li>${esc(i.code)}<small>${i.time}・${esc(i.category)}</small></li>`).join('');
+  $('msg').textContent = '読み取り: ' + code;
+  $('flash').className = 'ok'; setTimeout(() => $('flash').className = '', 400);
+  beep(); if(navigator.vibrate) navigator.vibrate(60);
+  flush();
+}
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+let sending = false;
+async function flush(){
+  $('q').textContent = queue.length ? `未送信 ${queue.length}件` : '';
+  if(sending || !gasUrl || !queue.length) return;
+  sending = true;
+  try{
+    while(queue.length){
+      // text/plain + no-cors でプリフライトを回避（レスポンスは読めない）
+      await fetch(gasUrl, {method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain'}, body: JSON.stringify(queue[0])});
+      queue.shift(); store.set('queue', queue);
+      $('q').textContent = queue.length ? `未送信 ${queue.length}件` : '';
+    }
+  }catch(e){ /* 圏外など。次回再送 */ }
+  sending = false;
+}
+window.addEventListener('online', flush);
+setInterval(flush, 15000);
+
+async function start(){
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}, audio:false});
+    const v = $('v'); v.srcObject = stream; await v.play();
+    $('msg').textContent = gasUrl ? 'QRコードをかざしてください' : '※「送信先URL設定」を行ってください';
+    requestAnimationFrame(tick);
+  }catch(e){
+    $('msg').textContent = 'カメラを使用できません（HTTPSで開き、カメラを許可してください）';
+  }
+}
+const cv = $('c'), ctx = cv.getContext('2d', {willReadFrequently:true});
+function tick(){
+  const v = $('v');
+  if(v.readyState === v.HAVE_ENOUGH_DATA){
+    const scale = Math.min(1, 640 / v.videoWidth);
+    cv.width = v.videoWidth * scale; cv.height = v.videoHeight * scale;
+    ctx.drawImage(v, 0, 0, cv.width, cv.height);
+    const img = ctx.getImageData(0, 0, cv.width, cv.height);
+    const r = jsQR(img.data, img.width, img.height, {inversionAttempts:'dontInvert'});
+    if(r && r.data){
+      const t = Date.now();
+      // 同じコードは3秒間無視（連続で別のコードは即読み取り）
+      if(r.data !== last.code || t - last.t > 3000){ record(r.data); }
+      last = {code: r.data, t};
+    }
+  }
+  requestAnimationFrame(tick);
+}
+document.addEventListener('visibilitychange', () => { if(!document.hidden) flush(); });
+renderCats(); flush(); start();
+</script>
+</body>
+</html>
